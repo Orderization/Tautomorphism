@@ -14,9 +14,6 @@ sudo pacman -S --needed base-devel rust git gtk4 glib2 pkgconf openssl wl-clipbo
 sudo install -m755 target/release/tautomorphism{,-config} /usr/local/bin/
 ```
 
-Before upgrading, close the old translator. Older versions may send selections
-to a remote API even when you select Local AI.
-
 ## Config
 
 Run `tautomorphism-config` to open settings.
