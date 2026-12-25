@@ -23,7 +23,7 @@ Run `tautomorphism-config` to open settings.
 
 ## Hyprland
 
-Add these bindings to your Hyprland configuration.
+Add your preferred keybindings for `tautomorphism` and `tautomorphism-config` to your Hyprland configuration.
 
 ```ini
 bind = SUPER, T, exec, tautomorphism
