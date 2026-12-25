@@ -6,11 +6,17 @@ use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::PathBuf;
 use std::process::Command;
-use std::sync::mpsc::TryRecvError;
+use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+mod job;
+mod local;
+mod placement;
+mod settings;
+
 const APP_ID_MAIN: &str = "dev.orderization.Tautomorphism";
+const SETTINGS_CHANGED: &str = "settings-changed";
 const APP_ID_CONFIG: &str = "dev.orderization.Tautomorphism.Config";
 const PRODUCT_NAME: &str = "Tautomorphism";
 const GOOGLE_FREE_ENDPOINTS: [(&str, &str, bool); 2] = [
@@ -26,9 +32,14 @@ const GOOGLE_FREE_ENDPOINTS: [(&str, &str, bool); 2] = [
     ),
 ];
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 struct AppConfig {
+    translation_mode: TranslationMode,
+    local_model: local::Model,
+    local_device: local::Preference,
+    local_source_lang: String,
+    local_target_lang: String,
     engine: Engine,
     source_lang: String,
     target_lang: String,
@@ -57,35 +68,37 @@ struct AppConfig {
     popup_max_width: i32,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+enum TranslationMode {
+    #[default]
+    Remote,
+    Local,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 enum Engine {
+    #[default]
     GoogleFree,
     GoogleCloud,
     Baidu,
 }
 
-impl Default for Engine {
-    fn default() -> Self {
-        Self::GoogleFree
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 enum PopupPosition {
+    #[default]
     NearPointer,
     Center,
     None,
 }
 
-impl Default for PopupPosition {
-    fn default() -> Self {
-        Self::NearPointer
-    }
-}
-
 impl Default for AppConfig {
     fn default() -> Self {
         Self {
+            translation_mode: TranslationMode::Remote,
+            local_model: local::Model::default(),
+            local_device: local::Preference::default(),
+            local_source_lang: "auto".into(),
+            local_target_lang: "zh-CN".into(),
             engine: Engine::GoogleFree,
             source_lang: "auto".to_string(),
             target_lang: "zh-CN".to_string(),
@@ -116,12 +129,52 @@ impl Default for AppConfig {
     }
 }
 
+impl AppConfig {
+    fn validate_engine(&self) -> Result<()> {
+        if self.translation_mode == TranslationMode::Local {
+            return local::languages(self).map(|_| ());
+        }
+        match self.engine {
+            Engine::GoogleCloud if self.google_api_key.trim().is_empty() => {
+                Err(anyhow!("Enter a Google Cloud API key."))
+            }
+            Engine::Baidu
+                if self.baidu_appid.trim().is_empty() || self.baidu_secret.trim().is_empty() =>
+            {
+                Err(anyhow!("Enter the Baidu app ID and secret."))
+            }
+            _ => Ok(()),
+        }
+    }
+}
+
 pub fn run_popup() {
     let app = gtk::Application::builder()
         .application_id(APP_ID_MAIN)
         .build();
 
-    app.connect_activate(|app| build_popup_flow(app));
+    // End the resident process without activating it (activation sends Ctrl+C).
+    // The next hotkey starts a fresh process with the saved configuration.
+    let reload = gtk::gio::SimpleAction::new(SETTINGS_CHANGED, None);
+    let weak_app = app.downgrade();
+    reload.connect_activate(move |_, _| {
+        if let Some(app) = weak_app.upgrade() {
+            app.quit();
+        }
+    });
+    app.add_action(&reload);
+
+    let current = std::cell::RefCell::new(None::<Arc<local::Task>>);
+    app.connect_activate(move |app| {
+        let task = Arc::new(local::Task::default());
+        if let Some(old) = current.replace(Some(task.clone())) {
+            old.cancel();
+        }
+        for window in app.windows() {
+            window.destroy();
+        }
+        build_popup_flow(app, task);
+    });
     app.run();
 }
 
@@ -130,7 +183,7 @@ pub fn run_config() {
         .application_id(APP_ID_CONFIG)
         .build();
 
-    app.connect_activate(|app| build_settings_ui(app));
+    app.connect_activate(settings::build_settings_ui);
     app.run();
 }
 
@@ -152,44 +205,68 @@ fn legacy_config_paths() -> Vec<PathBuf> {
     }
 }
 
-fn load_config() -> AppConfig {
-    if let Ok(path) = config_path() {
-        if let Ok(text) = fs::read_to_string(&path) {
-            if let Ok(config) = serde_json::from_str::<AppConfig>(&text) {
-                return config;
-            }
-        }
-    }
-
-    for path in legacy_config_paths() {
-        if let Ok(text) = fs::read_to_string(path) {
-            if let Ok(config) = serde_json::from_str::<AppConfig>(&text) {
-                let _ = save_config(&config);
-                return config;
-            }
-        }
-    }
-
-    AppConfig::default()
+fn read_config(path: &std::path::Path) -> Result<Option<AppConfig>> {
+    let text = match fs::read_to_string(path) {
+        Ok(text) => text,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(err) => return Err(anyhow!("Cannot read {}: {err}", path.display())),
+    };
+    serde_json::from_str(&text)
+        .map(Some)
+        .map_err(|err| anyhow!("Invalid settings in {}: {err}", path.display()))
 }
 
-fn save_config(config: &AppConfig) -> Result<()> {
-    let path = config_path()?;
+fn load_config() -> Result<(PathBuf, AppConfig)> {
+    let file = config_path()?;
+    // Only a missing file should trigger migration or the first-run defaults.
+    if let Some(config) = read_config(&file)? {
+        return Ok((file, config));
+    }
+    for path in legacy_config_paths() {
+        if let Some(config) = read_config(&path)? {
+            save_config(&file, &config)?;
+            return Ok((file, config));
+        }
+    }
+    Ok((file, AppConfig::default()))
+}
+
+fn save_config(path: &std::path::Path, config: &AppConfig) -> Result<()> {
     let text = serde_json::to_string_pretty(config)?;
     fs::write(path, text)?;
     Ok(())
 }
 
-fn build_popup_flow(app: &gtk::Application) {
-    let mut app_hold = Some(app.hold());
-
-    let config = load_config();
-    let old_clipboard = if config.restore_clipboard { read_clipboard().ok() } else { None };
+fn build_popup_flow(app: &gtk::Application, task: Arc<local::Task>) {
+    let config = match load_config() {
+        Ok((_, config)) => config,
+        Err(err) => {
+            let defaults = AppConfig::default();
+            show_result_popup(
+                &new_popup(app, &defaults),
+                &defaults,
+                &err.to_string(),
+                None,
+            );
+            return;
+        }
+    };
+    let is_local = config.translation_mode == TranslationMode::Local;
+    // With a session bus, subsequent hotkeys activate this process and reuse its model.
+    app.set_inactivity_timeout(if is_local { 300_000 } else { 0 });
+    if !is_local {
+        local::release();
+    }
+    let old_clipboard = if config.restore_clipboard {
+        read_clipboard().ok()
+    } else {
+        None
+    };
 
     let selected_text = match acquire_selected_text(&config) {
-        Ok(text) if !text.trim().is_empty() => normalize_clip(text, config.max_chars),
-        Ok(_) => "No selected text".to_string(),
-        Err(err) => format!("Selection error: {err}"),
+        Ok(text) if !text.trim().is_empty() => Ok(normalize_clip(text, config.max_chars)),
+        Ok(_) => Err("No selected text".to_string()),
+        Err(err) => Err(format!("Selection error: {err}")),
     };
 
     if config.restore_clipboard {
@@ -198,96 +275,160 @@ fn build_popup_flow(app: &gtk::Application) {
         }
     }
 
-    let (sender, receiver) = std::sync::mpsc::channel::<Result<String, String>>();
-    let text_for_thread = selected_text.clone();
-    let config_for_thread = config.clone();
-    thread::spawn(move || {
-        let output = translate(&text_for_thread, &config_for_thread).map_err(|e| e.to_string());
-        let _ = sender.send(output);
-    });
-
-    let app_for_result = app.clone();
-    let config_for_result = config.clone();
-    glib::timeout_add_local(Duration::from_millis(20), move || match receiver.try_recv() {
-        Ok(message) => {
-            let text = match message {
-                Ok(text) => text,
-                Err(err) => format!("Translation failed: {err}"),
-            };
-            if config_for_result.auto_copy_result {
-                let _ = set_clipboard(&text);
+    let window = new_popup(app, &config);
+    let text_for_thread = match selected_text {
+        Ok(text) => text,
+        Err(message) => {
+            show_result_popup(&window, &config, &message, None);
+            return;
+        }
+    };
+    let worker_config = config.clone();
+    let progress_window = window.clone();
+    let progress_config = config.clone();
+    job::run(
+        app,
+        task.clone(),
+        move |task| {
+            if !is_local {
+                return None;
             }
-            show_result_popup(&app_for_result, &config_for_result, &text);
-            drop(app_hold.take());
-            glib::ControlFlow::Break
-        }
-        Err(TryRecvError::Empty) => glib::ControlFlow::Continue,
-        Err(TryRecvError::Disconnected) => {
-            show_result_popup(&app_for_result, &config_for_result, "Translation worker exited");
-            drop(app_hold.take());
-            glib::ControlFlow::Break
-        }
-    });
+            let progress = job::Progress::new(task);
+            let task = task.clone();
+            progress_window.connect_close_request(move |_| {
+                task.cancel();
+                glib::Propagation::Proceed
+            });
+            progress_window.set_default_size(clamp_popup_width(310, &progress_config), -1);
+            progress_window.set_child(Some(&progress.root));
+            present_popup(&progress_window, &progress_config);
+            Some(progress)
+        },
+        move |task| translate(&text_for_thread, &worker_config, task),
+        move |message| {
+            let (text, source) = match message {
+                Some(Ok(text)) => {
+                    if config.auto_copy_result {
+                        let _ = set_clipboard(&text);
+                    }
+                    (text, Some(translation_source(&config, task.used_gpu())))
+                }
+                Some(Err(err)) => (format!("Translation failed: {err}"), None),
+                None => {
+                    window.destroy();
+                    return;
+                }
+            };
+            show_result_popup(&window, &config, &text, source);
+        },
+    );
 }
 
-fn show_result_popup(app: &gtk::Application, config: &AppConfig, text: &str) {
-    let width = popup_width_for_text(text, config);
+fn translation_source(config: &AppConfig, gpu: bool) -> (&'static str, &'static str) {
+    if config.translation_mode == TranslationMode::Remote {
+        let engine = match config.engine {
+            Engine::GoogleFree => "Google Free",
+            Engine::GoogleCloud => "Google Cloud",
+            Engine::Baidu => "Baidu",
+        };
+        ("API", engine)
+    } else if gpu {
+        ("GPU", "Hy-MT2 · CUDA")
+    } else if config.local_device == local::Preference::GpuFirst {
+        ("CPU", "Hy-MT2 · GPU unavailable")
+    } else {
+        ("CPU", "Hy-MT2 · CPU only")
+    }
+}
+
+fn new_popup(app: &gtk::Application, config: &AppConfig) -> gtk::ApplicationWindow {
     let window = gtk::ApplicationWindow::builder()
         .application(app)
         .title(PRODUCT_NAME)
-        .default_width(width)
         .resizable(false)
         .decorated(false)
         .build();
 
+    placement::install(&window, config);
     window.set_focusable(!config.popup_no_focus);
     window.set_can_focus(!config.popup_no_focus);
 
-    let root = gtk::Box::new(gtk::Orientation::Vertical, 0);
-    root.set_margin_top(7);
-    root.set_margin_bottom(7);
-    root.set_margin_start(9);
-    root.set_margin_end(9);
-    root.set_size_request(width, -1);
-
-    let label = gtk::Label::new(Some(text.trim()));
-    label.set_xalign(0.0);
-    label.set_wrap(true);
-    label.set_wrap_mode(gtk::pango::WrapMode::WordChar);
-    label.set_max_width_chars(((width - 18) / 8).clamp(8, 140));
-    label.set_selectable(config.selectable_text);
-    label.set_hexpand(false);
-    root.append(&label);
-
-    window.set_child(Some(&root));
-
     let key = gtk::EventControllerKey::new();
-    let app_for_escape = app.clone();
+    let popup = window.downgrade();
     key.connect_key_pressed(move |_, keyval, _, _| {
         if keyval == gtk::gdk::Key::Escape {
-            app_for_escape.quit();
+            if let Some(window) = popup.upgrade() {
+                window.close();
+            }
             return glib::Propagation::Stop;
         }
         glib::Propagation::Proceed
     });
     window.add_controller(key);
 
-    install_close_behaviour(&window, app, config);
-    install_auto_close(app, config.auto_close_seconds);
-    install_pointer_away_close(app, config);
+    window
+}
 
+fn present_popup(window: &gtk::ApplicationWindow, config: &AppConfig) {
+    if window.get_visible() {
+        return;
+    }
     if config.popup_no_focus {
         window.set_visible(true);
     } else {
         window.present();
     }
+}
 
-    schedule_hyprland_popup_placement(config.clone());
+fn show_result_popup(
+    window: &gtk::ApplicationWindow,
+    config: &AppConfig,
+    text: &str,
+    source: Option<(&str, &str)>,
+) {
+    let width = popup_width_for_text(text, config);
+    let root = gtk::Box::new(gtk::Orientation::Vertical, 0);
+    root.set_margin_top(7);
+    root.set_margin_bottom(7);
+    let margin = 9;
+    let content_width = width - 2 * margin;
+    root.set_margin_start(margin);
+    root.set_margin_end(margin);
+    root.set_size_request(content_width, -1);
+
+    let label = gtk::Label::new(Some(text.trim()));
+    label.set_xalign(0.0);
+    label.set_wrap(true);
+    label.set_wrap_mode(gtk::pango::WrapMode::WordChar);
+    label.set_max_width_chars((content_width / 8).clamp(8, 140));
+    label.set_selectable(config.selectable_text && !config.close_on_mouse_move);
+    label.set_hexpand(false);
+    root.append(&label);
+    if let Some((name, detail)) = source {
+        let info = gtk::Label::new(None);
+        info.set_markup(&format!("<span size='70%'>{name}</span>"));
+        info.set_opacity(0.5);
+        info.set_halign(gtk::Align::Start);
+        info.set_tooltip_text(Some(detail));
+        root.append(&info);
+    }
+
+    window.set_child(Some(&root));
+    window.set_default_size(width, -1);
+    // Progress can outlast the configured reading time. Arm dismissal only now.
+    install_close_behaviour(window, config);
+    install_auto_close(window, config.auto_close_seconds);
+    install_pointer_away_close(window, config);
+    present_popup(window, config);
+}
+
+fn clamp_popup_width(width: i32, config: &AppConfig) -> i32 {
+    let min_width = config.popup_min_width.clamp(60, 600);
+    let max_width = config.popup_max_width.clamp(min_width, 1400);
+    width.clamp(min_width, max_width)
 }
 
 fn popup_width_for_text(text: &str, config: &AppConfig) -> i32 {
-    let min_width = config.popup_min_width.clamp(60, 600);
-    let max_width = config.popup_max_width.clamp(min_width, 1400);
     let mut max_line_px = 0;
 
     for line in text.lines() {
@@ -298,51 +439,56 @@ fn popup_width_for_text(text: &str, config: &AppConfig) -> i32 {
         max_line_px = max_line_px.max(px);
     }
 
-    if max_line_px == 0 {
-        return min_width;
-    }
-
-    (max_line_px + 32).clamp(min_width, max_width)
+    clamp_popup_width(max_line_px + 32, config)
 }
 
-fn install_close_behaviour(
-    window: &gtk::ApplicationWindow,
-    app: &gtk::Application,
-    config: &AppConfig,
-) {
+fn install_close_behaviour(window: &gtk::ApplicationWindow, config: &AppConfig) {
     if config.close_on_mouse_leave || config.close_on_mouse_move {
         let motion = gtk::EventControllerMotion::new();
 
         if config.close_on_mouse_leave {
-            let app_for_leave = app.clone();
-            motion.connect_leave(move |_| app_for_leave.quit());
+            let popup = window.downgrade();
+            motion.connect_leave(move |_| {
+                if let Some(window) = popup.upgrade() {
+                    window.close();
+                }
+            });
         }
 
         if config.close_on_mouse_move {
-            let app_for_motion = app.clone();
-            motion.connect_motion(move |_, _, _| app_for_motion.quit());
+            let popup = window.downgrade();
+            motion.connect_motion(move |_, _, _| {
+                if let Some(window) = popup.upgrade() {
+                    window.close();
+                }
+            });
         }
 
         window.add_controller(motion);
     }
 
-    if config.close_on_focus_lost {
-        let focus = gtk::EventControllerFocus::new();
-        let app_for_focus = app.clone();
-        focus.connect_leave(move |_| app_for_focus.quit());
-        window.add_controller(focus);
+    if config.close_on_focus_lost && !config.popup_no_focus {
+        window.connect_is_active_notify(move |window| {
+            if !window.is_active() {
+                window.close();
+            }
+        });
     }
 }
 
-fn install_auto_close(app: &gtk::Application, seconds: u32) {
+fn install_auto_close(window: &gtk::ApplicationWindow, seconds: u32) {
     if seconds == 0 {
         return;
     }
-    let app_for_timer = app.clone();
-    glib::timeout_add_local_once(Duration::from_secs(seconds as u64), move || app_for_timer.quit());
+    let popup = window.downgrade();
+    glib::timeout_add_local_once(Duration::from_secs(seconds as u64), move || {
+        if let Some(window) = popup.upgrade() {
+            window.close();
+        }
+    });
 }
 
-fn install_pointer_away_close(app: &gtk::Application, config: &AppConfig) {
+fn install_pointer_away_close(window: &gtk::ApplicationWindow, config: &AppConfig) {
     if !config.close_when_pointer_away {
         return;
     }
@@ -352,48 +498,21 @@ fn install_pointer_away_close(app: &gtk::Application, config: &AppConfig) {
     };
 
     let radius = config.pointer_away_radius.max(32);
-    let app_for_poll = app.clone();
+    let popup = window.downgrade();
     glib::timeout_add_local(Duration::from_millis(120), move || {
+        let Some(window) = popup.upgrade() else {
+            return glib::ControlFlow::Break;
+        };
         if let Some((x, y)) = hyprland_cursor_pos() {
             let dx = x - origin_x;
             let dy = y - origin_y;
             if dx * dx + dy * dy > radius * radius {
-                app_for_poll.quit();
+                window.close();
                 return glib::ControlFlow::Break;
             }
         }
         glib::ControlFlow::Continue
     });
-}
-
-fn schedule_hyprland_popup_placement(config: AppConfig) {
-    for delay in [25_u64, 70, 140, 260] {
-        let config_for_hypr = config.clone();
-        glib::timeout_add_local_once(Duration::from_millis(delay), move || {
-            apply_hyprland_popup_rules(&config_for_hypr);
-        });
-    }
-}
-
-fn apply_hyprland_popup_rules(config: &AppConfig) {
-    let selector = own_hypr_window_selector().unwrap_or_else(|| "activewindow".to_string());
-
-    if config.force_floating || config.popup_position != PopupPosition::None {
-        run_hypr_dispatch("setfloating", &selector);
-    }
-
-    match config.popup_position {
-        PopupPosition::NearPointer => {
-            if let Some((x, y)) = hyprland_cursor_pos() {
-                let x = (x + config.pointer_offset_x).max(0);
-                let y = (y + config.pointer_offset_y).max(0);
-                let arg = format!("exact {x} {y},{selector}");
-                run_hypr_dispatch("movewindowpixel", &arg);
-            }
-        }
-        PopupPosition::Center => run_hypr_dispatch("centerwindow", &selector),
-        PopupPosition::None => {}
-    }
 }
 
 fn run_hypr_dispatch(dispatcher: &str, arg: &str) {
@@ -403,7 +522,10 @@ fn run_hypr_dispatch(dispatcher: &str, arg: &str) {
 }
 
 fn own_hypr_window_selector() -> Option<String> {
-    let output = Command::new("hyprctl").args(["clients", "-j"]).output().ok()?;
+    let output = Command::new("hyprctl")
+        .args(["clients", "-j"])
+        .output()
+        .ok()?;
     if !output.status.success() {
         return None;
     }
@@ -420,7 +542,10 @@ fn own_hypr_window_selector() -> Option<String> {
 
         let address = client.get("address").and_then(|v| v.as_str())?;
         let selector = format!("address:{address}");
-        let class = client.get("class").and_then(|v| v.as_str()).unwrap_or_default();
+        let class = client
+            .get("class")
+            .and_then(|v| v.as_str())
+            .unwrap_or_default();
 
         if class == APP_ID_MAIN || class.contains("Tautomorphism") {
             return Some(selector);
@@ -446,253 +571,6 @@ fn hyprland_cursor_pos() -> Option<(i32, i32)> {
     let x = parts.next()?.parse::<i32>().ok()?;
     let y = parts.next()?.parse::<i32>().ok()?;
     Some((x, y))
-}
-
-fn build_settings_ui(app: &gtk::Application) {
-    let config = load_config();
-
-    let window = gtk::ApplicationWindow::builder()
-        .application(app)
-        .title("Tautomorphism Settings")
-        .default_width(660)
-        .default_height(680)
-        .resizable(true)
-        .decorated(true)
-        .build();
-
-    let outer = gtk::Box::new(gtk::Orientation::Vertical, 10);
-    outer.set_margin_top(12);
-    outer.set_margin_bottom(12);
-    outer.set_margin_start(12);
-    outer.set_margin_end(12);
-
-    let scroll = gtk::ScrolledWindow::builder()
-        .vexpand(true)
-        .hexpand(true)
-        .build();
-    let root = gtk::Box::new(gtk::Orientation::Vertical, 12);
-    scroll.set_child(Some(&root));
-    outer.append(&scroll);
-
-    let translation_box = add_section(&root, "Translation");
-    let engine = gtk::ComboBoxText::new();
-    engine.append(Some("google_free"), "Google Free");
-    engine.append(Some("google_cloud"), "Google Cloud");
-    engine.append(Some("baidu"), "Baidu");
-    engine.set_active_id(Some(match config.engine {
-        Engine::GoogleFree => "google_free",
-        Engine::GoogleCloud => "google_cloud",
-        Engine::Baidu => "baidu",
-    }));
-    add_row(&translation_box, "Engine", &engine);
-
-    let source_lang = gtk::Entry::builder().text(&config.source_lang).build();
-    add_row(&translation_box, "From", &source_lang);
-
-    let target_lang = gtk::Entry::builder().text(&config.target_lang).build();
-    add_row(&translation_box, "To", &target_lang);
-
-    let baidu_target = gtk::Entry::builder().text(&config.baidu_target_lang).build();
-    add_row(&translation_box, "Baidu to", &baidu_target);
-
-    let api_box = add_section(&root, "API");
-    let google_key = gtk::Entry::builder().text(&config.google_api_key).build();
-    google_key.set_visibility(false);
-    add_row(&api_box, "Google key", &google_key);
-
-    let baidu_appid = gtk::Entry::builder().text(&config.baidu_appid).build();
-    add_row(&api_box, "Baidu appid", &baidu_appid);
-
-    let baidu_secret = gtk::Entry::builder().text(&config.baidu_secret).build();
-    baidu_secret.set_visibility(false);
-    add_row(&api_box, "Baidu secret", &baidu_secret);
-
-    let selection_box = add_section(&root, "Selection");
-    let copy_delay = spin(0.0, 1000.0, 10.0, config.copy_delay_ms as f64);
-    add_row(&selection_box, "Copy delay", &copy_delay);
-
-    let max_chars = spin(80.0, 5000.0, 20.0, config.max_chars as f64);
-    add_row(&selection_box, "Max chars", &max_chars);
-
-    let restore_clipboard = gtk::CheckButton::with_label("Restore clipboard");
-    restore_clipboard.set_active(config.restore_clipboard);
-    selection_box.append(&restore_clipboard);
-
-    let popup_box = add_section(&root, "Popup");
-    let popup_position = gtk::ComboBoxText::new();
-    popup_position.append(Some("near_pointer"), "Near pointer");
-    popup_position.append(Some("center"), "Center");
-    popup_position.append(Some("none"), "Do not move");
-    popup_position.set_active_id(Some(match config.popup_position {
-        PopupPosition::NearPointer => "near_pointer",
-        PopupPosition::Center => "center",
-        PopupPosition::None => "none",
-    }));
-    add_row(&popup_box, "Position", &popup_position);
-
-    let offset_x = spin(-300.0, 300.0, 1.0, config.pointer_offset_x as f64);
-    add_row(&popup_box, "Offset X", &offset_x);
-
-    let offset_y = spin(-300.0, 300.0, 1.0, config.pointer_offset_y as f64);
-    add_row(&popup_box, "Offset Y", &offset_y);
-
-    let min_width = spin(60.0, 600.0, 10.0, config.popup_min_width as f64);
-    add_row(&popup_box, "Min width", &min_width);
-
-    let max_width = spin(120.0, 1400.0, 10.0, config.popup_max_width as f64);
-    add_row(&popup_box, "Max width", &max_width);
-
-    let auto_close = spin(0.0, 120.0, 1.0, config.auto_close_seconds as f64);
-    add_row(&popup_box, "Auto-close", &auto_close);
-
-    let force_floating = gtk::CheckButton::with_label("Floating popup");
-    force_floating.set_active(config.force_floating);
-    popup_box.append(&force_floating);
-
-    let popup_no_focus = gtk::CheckButton::with_label("Do not focus popup");
-    popup_no_focus.set_active(config.popup_no_focus);
-    popup_box.append(&popup_no_focus);
-
-    let selectable = gtk::CheckButton::with_label("Selectable result");
-    selectable.set_active(config.selectable_text);
-    popup_box.append(&selectable);
-
-    let auto_copy = gtk::CheckButton::with_label("Copy result");
-    auto_copy.set_active(config.auto_copy_result);
-    popup_box.append(&auto_copy);
-
-    let close_box = add_section(&root, "Close");
-    let close_leave = gtk::CheckButton::with_label("Mouse leaves popup");
-    close_leave.set_active(config.close_on_mouse_leave);
-    close_box.append(&close_leave);
-
-    let close_move = gtk::CheckButton::with_label("Mouse moves inside popup");
-    close_move.set_active(config.close_on_mouse_move);
-    close_box.append(&close_move);
-
-    let close_pointer_away = gtk::CheckButton::with_label("Pointer moves away");
-    close_pointer_away.set_active(config.close_when_pointer_away);
-    close_box.append(&close_pointer_away);
-
-    let pointer_radius = spin(32.0, 1200.0, 10.0, config.pointer_away_radius as f64);
-    add_row(&close_box, "Away radius", &pointer_radius);
-
-    let close_focus = gtk::CheckButton::with_label("Focus lost");
-    close_focus.set_active(config.close_on_focus_lost);
-    close_box.append(&close_focus);
-
-    let network_box = add_section(&root, "Network");
-    let timeout = spin(2.0, 60.0, 1.0, config.timeout_seconds as f64);
-    add_row(&network_box, "Timeout", &timeout);
-
-    let bottom = gtk::Box::new(gtk::Orientation::Horizontal, 8);
-    bottom.set_halign(gtk::Align::Fill);
-
-    let status = gtk::Label::new(None);
-    status.set_xalign(0.0);
-    status.set_hexpand(true);
-
-    let reset = gtk::Button::with_label("Reset");
-    let close = gtk::Button::with_label("Close");
-    let save = gtk::Button::with_label("Save");
-    save.add_css_class("suggested-action");
-
-    let status_for_save = status.clone();
-    save.connect_clicked(move |_| {
-        let min_width_value = min_width.value() as i32;
-        let max_width_value = (max_width.value() as i32).max(min_width_value);
-
-        let new_config = AppConfig {
-            engine: match engine.active_id().as_deref() {
-                Some("google_cloud") => Engine::GoogleCloud,
-                Some("baidu") => Engine::Baidu,
-                _ => Engine::GoogleFree,
-            },
-            source_lang: source_lang.text().trim().to_string(),
-            target_lang: target_lang.text().trim().to_string(),
-            baidu_target_lang: baidu_target.text().trim().to_string(),
-            google_api_key: google_key.text().to_string(),
-            baidu_appid: baidu_appid.text().to_string(),
-            baidu_secret: baidu_secret.text().to_string(),
-            copy_delay_ms: copy_delay.value() as u64,
-            max_chars: max_chars.value() as usize,
-            auto_close_seconds: auto_close.value() as u32,
-            close_on_mouse_leave: close_leave.is_active(),
-            close_on_mouse_move: close_move.is_active(),
-            close_when_pointer_away: close_pointer_away.is_active(),
-            pointer_away_radius: pointer_radius.value() as i32,
-            close_on_focus_lost: close_focus.is_active(),
-            restore_clipboard: restore_clipboard.is_active(),
-            selectable_text: selectable.is_active(),
-            auto_copy_result: auto_copy.is_active(),
-            timeout_seconds: timeout.value() as u64,
-            force_floating: force_floating.is_active(),
-            popup_no_focus: popup_no_focus.is_active(),
-            popup_position: match popup_position.active_id().as_deref() {
-                Some("center") => PopupPosition::Center,
-                Some("none") => PopupPosition::None,
-                _ => PopupPosition::NearPointer,
-            },
-            pointer_offset_x: offset_x.value() as i32,
-            pointer_offset_y: offset_y.value() as i32,
-            popup_min_width: min_width_value,
-            popup_max_width: max_width_value,
-        };
-
-        match save_config(&new_config) {
-            Ok(_) => status_for_save.set_text("Saved"),
-            Err(err) => status_for_save.set_text(&format!("Save failed: {err}")),
-        }
-    });
-
-    let status_for_reset = status.clone();
-    reset.connect_clicked(move |_| match save_config(&AppConfig::default()) {
-        Ok(_) => status_for_reset.set_text("Defaults saved"),
-        Err(err) => status_for_reset.set_text(&format!("Reset failed: {err}")),
-    });
-
-    let window_for_close = window.clone();
-    close.connect_clicked(move |_| window_for_close.close());
-
-    bottom.append(&status);
-    bottom.append(&reset);
-    bottom.append(&close);
-    bottom.append(&save);
-    outer.append(&bottom);
-
-    window.set_child(Some(&outer));
-    window.present();
-}
-
-fn add_section(root: &gtk::Box, title: &str) -> gtk::Box {
-    let frame = gtk::Frame::new(Some(title));
-    frame.set_hexpand(true);
-
-    let body = gtk::Box::new(gtk::Orientation::Vertical, 8);
-    body.set_margin_top(10);
-    body.set_margin_bottom(10);
-    body.set_margin_start(10);
-    body.set_margin_end(10);
-
-    frame.set_child(Some(&body));
-    root.append(&frame);
-    body
-}
-
-fn add_row<W: IsA<gtk::Widget>>(root: &gtk::Box, label: &str, widget: &W) {
-    let row = gtk::Box::new(gtk::Orientation::Horizontal, 10);
-    let lab = gtk::Label::new(Some(label));
-    lab.set_xalign(0.0);
-    lab.set_width_chars(16);
-    widget.set_hexpand(true);
-    row.append(&lab);
-    row.append(widget);
-    root.append(&row);
-}
-
-fn spin(min: f64, max: f64, step: f64, value: f64) -> gtk::SpinButton {
-    let adj = gtk::Adjustment::new(value, min, max, step, step * 10.0, 0.0);
-    gtk::SpinButton::new(Some(&adj), step, 0)
 }
 
 fn acquire_selected_text(config: &AppConfig) -> Result<String> {
@@ -782,10 +660,11 @@ fn join_single_line_breaks(text: &str) -> String {
     joined
 }
 
-fn translate(text: &str, config: &AppConfig) -> Result<String> {
-    if text.starts_with("Selection error:") || text == "No selected text" {
-        return Ok(text.to_string());
+fn translate(text: &str, config: &AppConfig, task: &local::Task) -> Result<String> {
+    if config.translation_mode == TranslationMode::Local {
+        return local::translate(text, config, task);
     }
+    config.validate_engine()?;
     match config.engine {
         Engine::GoogleFree => translate_google_free(text, config),
         Engine::GoogleCloud => translate_google_cloud(text, config),
@@ -916,9 +795,6 @@ fn parse_google_free_response(value: &serde_json::Value) -> Result<String> {
 
 fn translate_google_cloud(text: &str, config: &AppConfig) -> Result<String> {
     let key = config.google_api_key.trim();
-    if key.is_empty() {
-        return Err(anyhow!("Google key is empty"));
-    }
     let target = if config.target_lang.trim().is_empty() {
         "zh-CN"
     } else {
@@ -965,9 +841,6 @@ struct BaiduItem {
 fn translate_baidu(text: &str, config: &AppConfig) -> Result<String> {
     let appid = config.baidu_appid.trim();
     let secret = config.baidu_secret.trim();
-    if appid.is_empty() || secret.is_empty() {
-        return Err(anyhow!("Baidu credentials are empty"));
-    }
     let from = if config.source_lang.trim().is_empty() || config.source_lang.trim() == "auto" {
         "auto"
     } else {
@@ -978,7 +851,10 @@ fn translate_baidu(text: &str, config: &AppConfig) -> Result<String> {
     } else {
         config.baidu_target_lang.trim()
     };
-    let salt = SystemTime::now().duration_since(UNIX_EPOCH)?.as_millis().to_string();
+    let salt = SystemTime::now()
+        .duration_since(UNIX_EPOCH)?
+        .as_millis()
+        .to_string();
     let sign_raw = format!("{appid}{text}{salt}{secret}");
     let sign = format!("{:x}", md5::compute(sign_raw));
     let params = [
@@ -996,7 +872,11 @@ fn translate_baidu(text: &str, config: &AppConfig) -> Result<String> {
         .error_for_status()?
         .json()?;
     if let Some(items) = parsed.trans_result {
-        let out = items.into_iter().map(|x| x.dst).collect::<Vec<_>>().join("\n");
+        let out = items
+            .into_iter()
+            .map(|x| x.dst)
+            .collect::<Vec<_>>()
+            .join("\n");
         if !out.trim().is_empty() {
             return Ok(out);
         }
@@ -1004,7 +884,9 @@ fn translate_baidu(text: &str, config: &AppConfig) -> Result<String> {
     Err(anyhow!(
         "Baidu error {} {}",
         parsed.error_code.unwrap_or_else(|| "unknown".to_string()),
-        parsed.error_msg.unwrap_or_else(|| "empty result".to_string())
+        parsed
+            .error_msg
+            .unwrap_or_else(|| "empty result".to_string())
     ))
 }
 
@@ -1012,6 +894,83 @@ fn translate_baidu(text: &str, config: &AppConfig) -> Result<String> {
 mod tests {
     use super::{join_single_line_breaks, normalize_clip, parse_google_free_response};
     use serde_json::json;
+
+    #[test]
+    fn popup_identifies_the_actual_translation_source() {
+        let mut config = super::AppConfig::default();
+        assert_eq!(
+            super::translation_source(&config, false),
+            ("API", "Google Free")
+        );
+        config.engine = super::Engine::Baidu;
+        assert_eq!(super::translation_source(&config, false), ("API", "Baidu"));
+        config.translation_mode = super::TranslationMode::Local;
+        assert_eq!(super::translation_source(&config, true).0, "GPU");
+        assert_eq!(super::translation_source(&config, false).0, "CPU");
+        config.local_device = super::local::Preference::Cpu;
+        assert_eq!(super::translation_source(&config, false).0, "CPU");
+    }
+
+    #[test]
+    fn old_settings_default_only_missing_fields() {
+        let config: super::AppConfig = serde_json::from_value(json!({
+            "engine": "Baidu", "baidu_target_lang": "jp", "popup_position": "None"
+        }))
+        .unwrap();
+        assert_eq!(config.engine, super::Engine::Baidu);
+        assert_eq!(config.translation_mode, super::TranslationMode::Remote);
+        assert_eq!(config.local_model, super::local::Model::Balanced);
+        assert_eq!(config.local_device, super::local::Preference::GpuFirst);
+        assert_eq!(config.baidu_target_lang, "jp");
+        assert_eq!(config.popup_position, super::PopupPosition::None);
+        assert_eq!(config.timeout_seconds, 8);
+    }
+
+    #[test]
+    fn local_translation_ignores_remote_credentials_and_never_falls_back() {
+        let mut config = super::AppConfig {
+            engine: super::Engine::GoogleCloud,
+            translation_mode: super::TranslationMode::Local,
+            ..Default::default()
+        };
+        assert!(config.validate_engine().is_ok());
+        let task = super::local::Task::default();
+        task.cancel();
+        assert_eq!(
+            super::translate("test", &config, &task)
+                .unwrap_err()
+                .to_string(),
+            "Cancelled"
+        );
+        config.local_target_lang = "auto".into();
+        assert!(config.validate_engine().is_err());
+    }
+
+    #[test]
+    fn missing_and_broken_settings_are_distinct() {
+        let path =
+            std::env::temp_dir().join(format!("tautomorphism-{}-test.json", std::process::id()));
+        assert!(super::read_config(&path).unwrap().is_none());
+        std::fs::write(&path, "{").unwrap();
+        let result = super::read_config(&path);
+        std::fs::remove_file(path).unwrap();
+        assert!(result.is_err());
+    }
+
+    #[test]
+    fn credentials_are_required_only_for_the_selected_engine() {
+        let mut config = super::AppConfig::default();
+        assert!(config.validate_engine().is_ok());
+        config.engine = super::Engine::GoogleCloud;
+        assert!(config.validate_engine().is_err());
+        config.google_api_key = "test".into();
+        assert!(config.validate_engine().is_ok());
+        config.engine = super::Engine::Baidu;
+        config.baidu_appid = "id".into();
+        assert!(config.validate_engine().is_err());
+        config.baidu_secret = "secret".into();
+        assert!(config.validate_engine().is_ok());
+    }
 
     #[test]
     fn joins_single_pdf_line_breaks() {
